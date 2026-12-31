@@ -1,0 +1,194 @@
+/// BloodShield Live Internet Speed Test Engine.
+///
+/// Connects directly to Cloudflare's global Speed Test API (`speed.cloudflare.com`):
+/// - `/meta` -> Client IP, ISP / ASN, city, country, and Cloudflare edge PoP (colo)
+/// - `/__down?bytes=0` (x4 probes) -> Ping latency (ms) and jitter (ms)
+/// - `/__down?bytes=<N>` -> Real-time Download throughput (Mbps)
+/// - `/__up` (POST payload) -> Real-time Upload throughput (Mbps)
+namespace bloodshield
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SpeedTestResult {
+    pub ok: bool,
+    pub provider: str,
+    pub download_mbps: str,
+    pub download_x100: u64,
+    pub upload_mbps: str,
+    pub upload_x100: u64,
+    pub ping_ms: str,
+    pub ping_x100: u64,
+    pub jitter_ms: str,
+    pub jitter_x100: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub client_ip: str,
+    pub isp: str,
+    pub location: str,
+    pub server_colo: str,
+    pub rating: str,
+    pub total_ms: u64,
+    pub error_msg: str,
+}
+
+/// Computes Mbps scaled by 100 from `bytes` transferred in `elapsed_ns`.
+/// Formula: Mbps = (bytes * 8) / (elapsed_ns / 1e9) / 1e6 = (bytes * 8000) / elapsed_ns
+/// Scaled x100: (bytes * 800_000) / elapsed_ns
+pub fn compute_mbps_x100(bytes: u64, elapsed_ns: u64) -> u64 {
+    if bytes == 0 || elapsed_ns == 0 {
+        return 0
+    }
+    let mbps = (bytes.to_f64() * 8.0 * 1000.0) / elapsed_ns.to_f64()
+    (mbps * 100.0 + 0.5).to_u64()
+}
+
+pub fn rate_speed(download_x100: u64) -> str {
+    if download_x100 >= 20_000 {
+        "ULTRA FAST"
+    } else if download_x100 >= 8_000 {
+        "FAST"
+    } else if download_x100 >= 3_000 {
+        "GOOD"
+    } else if download_x100 >= 1_000 {
+        "MODERATE"
+    } else {
+        "SLOW"
+    }
+}
+
+priv fn parse_meta_json(body: [u8]) -> (str, str, str, str) {
+    try {
+        let cur = std.json.Cursor.new(body)
+        let ip = cur.field("clientIp")?.as_str() ?? "Unknown"
+        let isp = cur.field("asOrganization")?.as_str() ?? "Unknown ISP"
+        let city = cur.field("city")?.as_str() ?? ""
+        let country = cur.field("country")?.as_str() ?? ""
+        let colo = cur.field("colo")?.as_str() ?? "Edge"
+        let loc = if !city.is_empty() && !country.is_empty() {
+            "$city, $country"
+        } else if !country.is_empty() {
+            country
+        } else {
+            "Global"
+        }
+        (ip, isp, loc, colo)
+    } catch {
+        std.json.Bad { .. } => ("Unknown", "Unknown ISP", "Global", "Edge"),
+    }
+}
+
+/// Runs a complete live internet speed test against `base_url` (defaults to `https://speed.cloudflare.com`).
+pub fn run_speedtest(download_mb: u64 = 5, upload_mb: u64 = 2, base_url: str = "https://speed.cloudflare.com") -> SpeedTestResult needs { http.Client, std.sys.Clock } {
+    let total_t0 = std.sys.Clock.now()
+    let dl_mb = std.num.clamp(download_mb, 1, 25)
+    let ul_mb = std.num.clamp(upload_mb, 1, 10)
+    let dl_bytes_req = dl_mb * 1_000_000
+    let ul_bytes_req = ul_mb * 1_000_000
+
+    // 1. Fetch network metadata (/meta)
+    let (client_ip, isp, location, server_colo) = match (try http.Client.get("$base_url/meta")) {
+        .Ok(resp) if resp.status == 200u16 => parse_meta_json(resp.body.view_of()),
+        _ => ("Unknown", "Unknown ISP", "Global", "Cloudflare Edge"),
+    }
+
+    // 2. Measure latency (4 lightweight pings) & jitter
+    let pings_us: Vec<u64> = []
+    for _ in 0..4 {
+        let p0 = std.sys.Clock.now()
+        let pres = try http.Client.get("$base_url/__down?bytes=0")
+        let p1 = std.sys.Clock.now()
+        if pres is .Ok(r) {
+            if r.status >= 200u16 && r.status < 400u16 {
+                pings_us.push((p1 - p0) / 1000)
+            }
+        }
+    }
+
+    if pings_us.is_empty() {
+        return SpeedTestResult {
+            ok: false,
+            provider: "Cloudflare Speed Test API",
+            download_mbps: "0.00",
+            download_x100: 0,
+            upload_mbps: "0.00",
+            upload_x100: 0,
+            ping_ms: "0.00",
+            ping_x100: 0,
+            jitter_ms: "0.00",
+            jitter_x100: 0,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            client_ip,
+            isp,
+            location,
+            server_colo,
+            rating: "OFFLINE",
+            total_ms: (std.sys.Clock.now() - total_t0) / 1_000_000,
+            error_msg: "Could not reach Speed Test API at $base_url",
+        }
+    }
+
+    let min_us = pings_us[0]
+    let sum_diff_us: u64 = 0
+    for i in 0..pings_us.len() {
+        if pings_us[i] < min_us {
+            min_us = pings_us[i]
+        }
+        if i > 0 {
+            let prev = pings_us[i - 1]
+            let curr = pings_us[i]
+            let diff = if curr >= prev { curr - prev } else { prev - curr }
+            sum_diff_us += diff
+        }
+    }
+    let jitter_us = if pings_us.len() > 1 { sum_diff_us / (pings_us.len() - 1) } else { 0 }
+    let ping_x100 = min_us / 10
+    let jitter_x100 = jitter_us / 10
+
+    // 3. Measure Download speed
+    let dl_t0 = std.sys.Clock.now()
+    let dl_res = try http.Client.get("$base_url/__down?bytes=$dl_bytes_req")
+    let dl_elapsed = std.sys.Clock.now() - dl_t0
+    let (dl_bytes, dl_err): (u64, str) = match dl_res {
+        .Ok(resp) if resp.status == 200u16 => (resp.body.len(), ""),
+        .Ok(resp) => (0u64, "Download endpoint returned HTTP ${resp.status}"),
+        .Err(_) => (0u64, "Download test failed"),
+    }
+    let dl_x100 = compute_mbps_x100(dl_bytes, dl_elapsed)
+
+    // 4. Measure Upload speed
+    let payload = Vec.filled<u8>(ul_bytes_req, 0x42u8)
+    let ul_t0 = std.sys.Clock.now()
+    let ul_res = try http.Client.post("$base_url/__up", http.ClientBody.Bytes { data: move payload })
+    let ul_elapsed = std.sys.Clock.now() - ul_t0
+    let (ul_bytes, ul_err): (u64, str) = match ul_res {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => (ul_bytes_req, ""),
+        .Ok(resp) => (0u64, "Upload endpoint returned HTTP ${resp.status}"),
+        .Err(_) => (0u64, "Upload test failed"),
+    }
+    let ul_x100 = compute_mbps_x100(ul_bytes, ul_elapsed)
+
+    let err_msg = if !dl_err.is_empty() { dl_err } else { ul_err }
+    let total_ms = (std.sys.Clock.now() - total_t0) / 1_000_000
+
+    SpeedTestResult {
+        ok: dl_bytes > 0,
+        provider: "Cloudflare Speed Test API",
+        download_mbps: format_fixed2(dl_x100),
+        download_x100: dl_x100,
+        upload_mbps: format_fixed2(ul_x100),
+        upload_x100: ul_x100,
+        ping_ms: format_fixed2(ping_x100),
+        ping_x100,
+        jitter_ms: format_fixed2(jitter_x100),
+        jitter_x100,
+        downloaded_bytes: dl_bytes,
+        uploaded_bytes: ul_bytes,
+        client_ip,
+        isp,
+        location,
+        server_colo,
+        rating: rate_speed(dl_x100),
+        total_ms,
+        error_msg: err_msg,
+    }
+}

@@ -1,0 +1,703 @@
+/// BloodShield Antivirus & Deep File Threat Analyzer.
+///
+/// Inspects downloaded or local files in pure Blood:
+/// - Magic-byte true format detection (30+ formats including PE, ELF, Mach-O, PDF, DOCX/XLSX/PPTX, RAR4/5, 7z, ZIP, scripts)
+/// - Disguised / spoofed extension & double-extension attack detection (e.g. `invoice.pdf.exe`)
+/// - Native PE header parser (architecture, subsystem, section count, packer sections)
+/// - Cryptographic SHA-256 digest + EICAR signature detection
+/// - Shannon entropy calculation (detects packed, encrypted, or obfuscated payloads)
+/// - Static heuristic threat rules (process injection APIs, PowerShell/LOLBins, PDF JS/OpenAction, Office VBA macros, webhooks)
+/// - Optional live VirusTotal API v3 hash-reputation lookup via `VT_API_KEY`
+namespace bloodshield
+
+pub const MAX_SCAN_BYTES: u64 = 67_108_864
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ThreatFinding {
+    pub severity: str,
+    pub rule: str,
+    pub points: u64,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PeSummary {
+    pub arch: str,
+    pub subsystem: str,
+    pub sections: u64,
+    pub section_names: Vec<str>,
+    pub is_dll: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VirusTotalInfo {
+    pub checked: bool,
+    pub found: bool,
+    pub malicious: u64,
+    pub suspicious: u64,
+    pub harmless: u64,
+    pub undetected: u64,
+    pub status_note: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScanReport {
+    pub file_name: str,
+    pub file_path: str,
+    pub size_bytes: u64,
+    pub size_human: str,
+    pub declared_ext: str,
+    pub detected_type: str,
+    pub detected_category: str,
+    pub extension_mismatch: bool,
+    pub double_extension: bool,
+    pub sha256: str,
+    pub entropy: str,
+    pub entropy_x100: u64,
+    pub risk_score: u64,
+    pub verdict: str,
+    pub summary: str,
+    pub pe_info: Option<PeSummary>,
+    pub findings: Vec<ThreatFinding>,
+    pub scan_time_us: u64,
+    pub virustotal: VirusTotalInfo,
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576 {
+        let whole = bytes / 1024
+        let tenths = ((bytes % 1024) * 10) / 1024
+        return "$whole.$tenths KB"
+    }
+    if bytes < 1_073_741_824 {
+        let whole = bytes / 1_048_576
+        let tenths = ((bytes % 1_048_576) * 10) / 1_048_576
+        return "$whole.$tenths MB"
+    }
+    let whole = bytes / 1_073_741_824
+    let tenths = ((bytes % 1_073_741_824) * 10) / 1_073_741_824
+    "$whole.$tenths GB"
+}
+
+pub fn format_fixed2(scaled_x100: u64) -> str {
+    let whole = scaled_x100 / 100
+    let frac = scaled_x100 % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+pub fn base_name_of(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return ""
+    }
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return path.clone()
+    }
+    if last_sep + 1 >= n {
+        return path.clone()
+    }
+    path[last_sep + 1..n].clone()
+}
+
+pub fn extension_of(name: str) -> str {
+    let base = base_name_of(name)
+    let n = base.len()
+    let last_dot: u64 = 0
+    let found = false
+    for i in 0..n {
+        if base.byte(i) == 46u8 {
+            last_dot = i
+            found = true
+        }
+    }
+    if !found || last_dot == 0 || last_dot + 1 >= n {
+        return ""
+    }
+    let sub = base[last_dot + 1..n].clone()
+    std.text.ascii_lower_str(sub)
+}
+
+pub fn has_double_extension(name: str) -> bool {
+    let base = std.text.ascii_lower_str(base_name_of(name))
+    let parts = base.split(".")
+    if parts.len() < 3 {
+        return false
+    }
+    let last = parts[parts.len() - 1].clone()
+    let prev = parts[parts.len() - 2].clone()
+    let dangerous_final = last == "exe" || last == "scr" || last == "bat" || last == "cmd" || last == "ps1" || last == "vbs" || last == "js" || last == "msi" || last == "com" || last == "pif" || last == "hta"
+    let decoy_prev = prev == "pdf" || prev == "doc" || prev == "docx" || prev == "xls" || prev == "xlsx" || prev == "ppt" || prev == "pptx" || prev == "jpg" || prev == "jpeg" || prev == "png" || prev == "txt" || prev == "zip" || prev == "rar" || prev == "mp3" || prev == "mp4"
+    dangerous_final && decoy_prev
+}
+
+priv fn starts_bytes(data: [u8], pat: [u8]) -> bool {
+    if data.len < pat.len {
+        return false
+    }
+    for i in 0..pat.len {
+        if data[i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(haystack: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 || haystack.len < nlen {
+        return false
+    }
+    // Cap scan window to 4 MiB so giant files stay sub-millisecond.
+    let limit = if haystack.len > 4_194_304 { 4_194_304 } else { haystack.len }
+    if limit < nlen {
+        return false
+    }
+    let end = limit - nlen + 1
+    let first = ascii_lower_byte(needle.byte(0))
+    for i in 0..end {
+        if ascii_lower_byte(haystack[i]) == first {
+            let matched = for j in 1..nlen {
+                if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle.byte(j)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    let lo = data[off].to_u16()
+    let hi = data[off + 1].to_u16()
+    lo | (hi << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn parse_pe_summary(data: [u8]) -> Option<PeSummary> {
+    if data.len < 64 || data[0] != 0x4Du8 || data[1] != 0x5Au8 {
+        return .None
+    }
+    let pe_off = read_u32_le(data, 60).to_u64()
+    if pe_off + 24 > data.len {
+        return .None
+    }
+    if data[pe_off] != 0x50u8 || data[pe_off + 1] != 0x45u8 || data[pe_off + 2] != 0u8 || data[pe_off + 3] != 0u8 {
+        return .None
+    }
+    let machine = read_u16_le(data, pe_off + 4)
+    let arch = match machine {
+        0x014Cu16 => "x86 (32-bit)",
+        0x8664u16 => "x86-64 (64-bit)",
+        0xAA64u16 => "ARM64",
+        _ => "Unknown PE Machine",
+    }
+    let num_sections = read_u16_le(data, pe_off + 6).to_u64()
+    let opt_size = read_u16_le(data, pe_off + 20).to_u64()
+    let characteristics = read_u16_le(data, pe_off + 22)
+    let is_dll = (characteristics & 0x2000u16) != 0u16
+
+    let subsystem = "Unknown"
+    let opt_off = pe_off + 24
+    if opt_size >= 70 && opt_off + 70 <= data.len {
+        let sub = read_u16_le(data, opt_off + 68)
+        subsystem = match sub {
+            1u16 => "Native Driver",
+            2u16 => "Windows GUI",
+            3u16 => "Windows Console",
+            10u16 => "EFI Application",
+            _ => "Subsystem $sub",
+        }
+    }
+
+    let names: Vec<str> = []
+    let sec_table = opt_off + opt_size
+    let max_sec = if num_sections > 16 { 16 } else { num_sections }
+    for idx in 0..max_sec {
+        let soff = sec_table + idx * 40
+        if soff + 8 > data.len {
+            break
+        }
+        let sb = std.bytes.Bytes.with_capacity(8)
+        for k in 0..8 {
+            let c = data[soff + k]
+            if c == 0u8 {
+                break
+            }
+            if c >= 32u8 && c <= 126u8 {
+                sb.push_byte(c)
+            }
+        }
+        let sname = sb.to_str() ?? ""
+        if !sname.is_empty() {
+            names.push(move sname)
+        }
+    }
+
+    .Some(PeSummary {
+        arch,
+        subsystem,
+        sections: num_sections,
+        section_names: move names,
+        is_dll,
+    })
+}
+
+priv fn is_mostly_text(data: [u8]) -> bool {
+    if data.len == 0 {
+        return true
+    }
+    let sample = if data.len > 4096 { 4096 } else { data.len }
+    let printable: u64 = 0
+    for i in 0..sample {
+        let b = data[i]
+        if (b >= 32u8 && b <= 126u8) || b == 9u8 || b == 10u8 || b == 13u8 || b >= 128u8 {
+            printable += 1
+        }
+    }
+    printable * 100 >= sample * 85
+}
+
+/// Detects the true file type and high-level category from raw magic bytes and structure.
+pub fn detect_magic_type(data: [u8], declared_ext: str) -> (str, str) {
+    if data.len == 0 {
+        return ("Empty File", "other")
+    }
+    // Windows PE / MZ
+    if data.len >= 2 && data[0] == 0x4Du8 && data[1] == 0x5Au8 {
+        if parse_pe_summary(data) is .Some(pe) {
+            if pe.is_dll {
+                return ("Windows PE Dynamic Library (DLL, ${pe.arch})", "exe")
+            }
+            return ("Windows PE Executable (${pe.arch}, ${pe.subsystem})", "exe")
+        }
+        return ("DOS / MZ Executable", "exe")
+    }
+    // ELF binary (verified with binfmt)
+    if starts_bytes(data, [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]) {
+        if binfmt.parse_elf64(data) is .Some(_) {
+            return ("Linux/Unix ELF 64-bit Binary", "exe")
+        }
+        return ("Linux/Unix ELF Binary", "exe")
+    }
+    // Mach-O
+    if starts_bytes(data, [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8]) || starts_bytes(data, [0xCEu8, 0xFAu8, 0xEDu8, 0xFEu8]) || starts_bytes(data, [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]) {
+        return ("macOS Mach-O Binary", "exe")
+    }
+    // PDF
+    if starts_bytes(data, [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8]) {
+        return ("PDF Document", "pdf")
+    }
+    // RAR5 / RAR4
+    if starts_bytes(data, [0x52u8, 0x61u8, 0x72u8, 0x21u8, 0x1Au8, 0x07u8, 0x01u8, 0x00u8]) {
+        return ("RAR5 Archive", "archive")
+    }
+    if starts_bytes(data, [0x52u8, 0x61u8, 0x72u8, 0x21u8, 0x1Au8, 0x07u8, 0x00u8]) {
+        return ("RAR4 Archive", "archive")
+    }
+    // 7-Zip
+    if starts_bytes(data, [0x37u8, 0x7Au8, 0xBCu8, 0xAFu8, 0x27u8, 0x1Cu8]) {
+        return ("7-Zip Archive", "archive")
+    }
+    // GZIP
+    if starts_bytes(data, [0x1Fu8, 0x8Bu8, 0x08u8]) {
+        return ("GZIP Compressed Archive", "archive")
+    }
+    // Zstandard
+    if starts_bytes(data, [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8]) {
+        return ("Zstandard Compressed Archive", "archive")
+    }
+    // ZIP & OpenXML / JAR / APK
+    if starts_bytes(data, [0x50u8, 0x4Bu8, 0x03u8, 0x04u8]) || starts_bytes(data, [0x50u8, 0x4Bu8, 0x05u8, 0x06u8]) {
+        if contains_ascii_ci(data, "word/document.xml") {
+            return ("Microsoft Word Document (DOCX)", "word")
+        }
+        if contains_ascii_ci(data, "xl/workbook.xml") {
+            return ("Microsoft Excel Workbook (XLSX)", "document")
+        }
+        if contains_ascii_ci(data, "ppt/presentation.xml") {
+            return ("Microsoft PowerPoint Deck (PPTX)", "document")
+        }
+        if contains_ascii_ci(data, "AndroidManifest.xml") {
+            return ("Android Application Package (APK)", "exe")
+        }
+        if contains_ascii_ci(data, "META-INF/MANIFEST.MF") {
+            return ("Java Archive (JAR)", "exe")
+        }
+        return ("ZIP Archive", "archive")
+    }
+    // Legacy OLE2 Microsoft Office (.doc / .xls / .ppt / .msi)
+    if starts_bytes(data, [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]) {
+        if declared_ext == "msi" {
+            return ("Windows Installer Package (MSI / OLE2)", "exe")
+        }
+        return ("Legacy Microsoft Office / OLE2 Document", "word")
+    }
+    // PNG / JPEG / GIF / SQLite / WebP
+    if starts_bytes(data, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) {
+        return ("PNG Image", "image")
+    }
+    if starts_bytes(data, [0xFFu8, 0xD8u8, 0xFFu8]) {
+        return ("JPEG Image", "image")
+    }
+    if starts_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8]) {
+        return ("GIF Image", "image")
+    }
+    if starts_bytes(data, [0x53u8, 0x51u8, 0x4Cu8, 0x69u8, 0x74u8, 0x65u8, 0x20u8, 0x66u8]) {
+        return ("SQLite 3 Database", "data")
+    }
+    if starts_bytes(data, [0x7Bu8, 0x5Cu8, 0x72u8, 0x74u8, 0x66u8]) {
+        return ("Rich Text Document (RTF)", "word")
+    }
+    if starts_bytes(data, [0x23u8, 0x21u8]) {
+        return ("Executable Shell Script (Shebang)", "script")
+    }
+    if is_mostly_text(data) {
+        if contains_ascii_ci(data, "powershell") || declared_ext == "ps1" {
+            return ("PowerShell Script", "script")
+        }
+        if declared_ext == "bat" || declared_ext == "cmd" || contains_ascii_ci(data, "@echo off") {
+            return ("Windows Batch Script", "script")
+        }
+        if declared_ext == "vbs" || declared_ext == "js" || declared_ext == "hta" {
+            return ("Executable Script (JS/VBS/HTA)", "script")
+        }
+        if contains_ascii_ci(data, "<html") || contains_ascii_ci(data, "<!doctype html") {
+            return ("HTML Document", "text")
+        }
+        return ("Plain Text / Source File", "text")
+    }
+    ("Unknown Binary Data", "binary")
+}
+
+/// Computes Shannon entropy in bits per byte, scaled by 100 (0..800 representing 0.00..8.00).
+pub fn compute_entropy_x100(data: [u8]) -> u64 {
+    if data.len == 0 {
+        return 0
+    }
+    let counts = Vec.filled<u64>(256, 0)
+    for i in 0..data.len {
+        let idx = data[i].to_u64()
+        counts[idx] = counts[idx] + 1
+    }
+    let total = data.len.to_f64()
+    let entropy: f64 = 0.0
+    for i in 0..256 {
+        let c = counts[i]
+        if c > 0 {
+            let p = c.to_f64() / total
+            entropy = entropy - p * std.f64.log2(p)
+        }
+    }
+    if entropy < 0.0 {
+        return 0
+    }
+    let scaled = (entropy * 100.0 + 0.5).to_u64()
+    if scaled > 800 { 800 } else { scaled }
+}
+
+priv fn is_extension_mismatch(declared_ext: str, detected_cat: str) -> bool {
+    if declared_ext.is_empty() {
+        return false
+    }
+    if detected_cat == "exe" {
+        return declared_ext != "exe" && declared_ext != "dll" && declared_ext != "sys" && declared_ext != "msi" && declared_ext != "scr" && declared_ext != "com" && declared_ext != "jar" && declared_ext != "apk" && declared_ext != "so" && declared_ext != "elf" && declared_ext != "bin" && declared_ext != "ocx"
+    }
+    if detected_cat == "script" {
+        return declared_ext == "pdf" || declared_ext == "jpg" || declared_ext == "jpeg" || declared_ext == "png" || declared_ext == "docx" || declared_ext == "doc" || declared_ext == "mp3" || declared_ext == "mp4"
+    }
+    if declared_ext == "pdf" && detected_cat != "pdf" {
+        return true
+    }
+    if (declared_ext == "png" || declared_ext == "jpg" || declared_ext == "jpeg" || declared_ext == "gif") && detected_cat != "image" {
+        return true
+    }
+    false
+}
+
+priv fn push_finding(mut findings: Vec<ThreatFinding>, score: u64, severity: str, rule: str, points: u64, detail: str) -> u64 {
+    findings.push(ThreatFinding {
+        severity: severity.clone(),
+        rule: rule.clone(),
+        points,
+        detail: detail.clone(),
+    })
+    let next = score + points
+    if next > 100 { 100 } else { next }
+}
+
+/// Core pure-Blood file analyzer (works on raw bytes from disk or HTTP upload).
+pub fn analyze_bytes(file_name: str, file_path: str, data: [u8]) -> ScanReport needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let digest = std.crypto.sha256(data)
+    let sha256_hex = std.enc.hex_str(digest)
+    let ext = extension_of(file_name)
+    let (detected_type, detected_cat) = detect_magic_type(data, ext)
+    let pe_info = parse_pe_summary(data)
+    let mismatch = is_extension_mismatch(ext, detected_cat)
+    let double_ext = has_double_extension(file_name)
+    let entropy_x100 = compute_entropy_x100(data)
+
+    let findings: Vec<ThreatFinding> = []
+    let score: u64 = 0
+
+    // 1. EICAR Standard Antivirus Test Signature (industry standard test file)
+    if contains_ascii_ci(data, "X5O!P%@AP[4\\PZX54(P^)7CC)7}$$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$$H+H*") || sha256_hex == "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f" {
+        score = push_finding(mut findings, score, "CRITICAL", "EICAR_TEST_SIGNATURE", 100, "Matched official EICAR antivirus test signature")
+    }
+
+    // 2. Spoofed / disguised extension
+    if mismatch {
+        let pts: u64 = if detected_cat == "exe" || detected_cat == "script" { 45 } else { 20 }
+        let sev = if pts >= 40 { "HIGH" } else { "MEDIUM" }
+        score = push_finding(mut findings, score, sev, "EXTENSION_SPOOFING", pts, "File claims '.$ext' but magic bytes identify it as $detected_type")
+    }
+
+    // 3. Double extension attack (e.g. invoice.pdf.exe)
+    if double_ext {
+        score = push_finding(mut findings, score, "HIGH", "DOUBLE_EXTENSION_MASQUERADE", 40, "Filename '$file_name' uses a decoy document/media extension before an executable extension")
+    }
+
+    // 4. High entropy (packing / encryption / obfuscation)
+    if detected_cat == "exe" && entropy_x100 >= 720 {
+        score = push_finding(mut findings, score, "MEDIUM", "HIGH_ENTROPY_EXECUTABLE", 25, "High Shannon entropy (${format_fixed2(entropy_x100)} / 8.00) suggests packed or encrypted code")
+    } else if detected_cat == "script" && entropy_x100 >= 600 {
+        score = push_finding(mut findings, score, "MEDIUM", "OBFUSCATED_SCRIPT_ENTROPY", 20, "Elevated script entropy (${format_fixed2(entropy_x100)}) may indicate Base64 or XOR obfuscation")
+    }
+
+    // 5. PE Packer sections check
+    if pe_info is .Some(pe) {
+        for sname in pe.section_names {
+            let low = std.text.ascii_lower_str(sname)
+            if low.starts_with("upx") || low.contains("aspack") || low.contains("themida") || low.contains("vmp") || low.contains("mpress") {
+                score = push_finding(mut findings, score, "HIGH", "PACKED_BINARY_SECTION", 30, "Suspicious packer section '$sname' detected in PE header")
+            }
+        }
+    }
+
+    // 6. Process injection & memory manipulation Windows APIs
+    let injection_hits: u64 = 0
+    if contains_ascii_ci(data, "VirtualAllocEx") || contains_ascii_ci(data, "WriteProcessMemory") {
+        injection_hits += 1
+    }
+    if contains_ascii_ci(data, "CreateRemoteThread") || contains_ascii_ci(data, "NtUnmapViewOfSection") {
+        injection_hits += 1
+    }
+    if contains_ascii_ci(data, "SetWindowsHookEx") || contains_ascii_ci(data, "QueueUserAPC") {
+        injection_hits += 1
+    }
+    if injection_hits >= 2 {
+        score = push_finding(mut findings, score, "HIGH", "PROCESS_INJECTION_APIS", 40, "Multiple Windows process-injection / hooking API references detected ($injection_hits groups)")
+    } else if injection_hits == 1 {
+        score = push_finding(mut findings, score, "MEDIUM", "SUSPICIOUS_WIN32_API", 18, "Sensitive Windows memory/hooking API reference detected")
+    }
+
+    // 7. Living-off-the-land / dropper shell commands
+    if contains_ascii_ci(data, "-encodedcommand") || contains_ascii_ci(data, "powershell -enc") || contains_ascii_ci(data, "invoke-expression") || contains_ascii_ci(data, "iex(") || contains_ascii_ci(data, "downloadstring(") {
+        score = push_finding(mut findings, score, "HIGH", "POWERSHELL_DROPPER_PATTERN", 35, "Encoded or dynamic PowerShell download/execution pattern detected")
+    }
+    if contains_ascii_ci(data, "certutil -urlcache") || contains_ascii_ci(data, "bitsadmin /transfer") || contains_ascii_ci(data, "mshta http") || contains_ascii_ci(data, "regsvr32 /s /n /u") {
+        score = push_finding(mut findings, score, "HIGH", "LOLBIN_DOWNLOADER", 35, "Living-off-the-Land binary (LOLBin) remote execution command detected")
+    }
+    if contains_ascii_ci(data, "discord.com/api/webhooks") || contains_ascii_ci(data, "api.telegram.org/bot") {
+        score = push_finding(mut findings, score, "HIGH", "EXFILTRATION_WEBHOOK", 35, "Embedded Discord/Telegram webhook URL (common in info-stealers)")
+    }
+
+    // 8. PDF active content & exploit vectors
+    if detected_cat == "pdf" {
+        if contains_ascii_ci(data, "/JavaScript") || contains_ascii_ci(data, "/JS ") {
+            score = push_finding(mut findings, score, "HIGH", "PDF_EMBEDDED_JAVASCRIPT", 35, "PDF contains embedded JavaScript payload (/JavaScript or /JS)")
+        }
+        if contains_ascii_ci(data, "/OpenAction") || contains_ascii_ci(data, "/Launch") {
+            score = push_finding(mut findings, score, "MEDIUM", "PDF_AUTO_ACTION", 25, "PDF specifies automatic trigger or launch action (/OpenAction or /Launch)")
+        }
+    }
+
+    // 9. Office VBA macro indicators
+    if detected_cat == "word" || detected_cat == "document" || ext == "docm" || ext == "xlsm" {
+        if contains_ascii_ci(data, "vbaProject.bin") || contains_ascii_ci(data, "AutoOpen") || contains_ascii_ci(data, "Document_Open") {
+            score = push_finding(mut findings, score, "HIGH", "OFFICE_VBA_MACROS", 35, "Office document contains executable VBA macro indicators")
+        }
+    }
+
+    let verdict = if score >= 65 {
+        "DANGEROUS"
+    } else if score >= 35 {
+        "SUSPICIOUS"
+    } else if score >= 15 {
+        "LOW_RISK"
+    } else {
+        "CLEAN"
+    }
+
+    let summary = if verdict == "CLEAN" {
+        "Verified as $detected_type with no static malware indicators."
+    } else if verdict == "LOW_RISK" {
+        "Identified as $detected_type with minor heuristic notices (${findings.len()} findings)."
+    } else if verdict == "SUSPICIOUS" {
+        "Caution: $detected_type triggered ${findings.len()} suspicious threat signals (score $score/100)."
+    } else {
+        "ALERT: High-confidence threat detected in $detected_type (score $score/100, ${findings.len()} findings)!"
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - t0
+    let scan_time_us = elapsed_ns / 1000
+
+    ScanReport {
+        file_name: file_name.clone(),
+        file_path: file_path.clone(),
+        size_bytes: data.len,
+        size_human: format_bytes(data.len),
+        declared_ext: ext,
+        detected_type,
+        detected_category: detected_cat,
+        extension_mismatch: mismatch,
+        double_extension: double_ext,
+        sha256: sha256_hex,
+        entropy: format_fixed2(entropy_x100),
+        entropy_x100,
+        risk_score: score,
+        verdict,
+        summary,
+        pe_info,
+        findings,
+        scan_time_us,
+        virustotal: VirusTotalInfo {
+            checked: false,
+            found: false,
+            malicious: 0,
+            suspicious: 0,
+            harmless: 0,
+            undetected: 0,
+            status_note: "Offline static analysis (set VT_API_KEY for live VirusTotal check)",
+        },
+    }
+}
+
+/// Scans a local file from disk (bounded safely to `MAX_SCAN_BYTES`).
+pub fn scan_file_path(path: str) -> ScanReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SCAN_BYTES)?
+    let name = base_name_of(path)
+    analyze_bytes(name, path, bytes.view_of())
+}
+
+/// Optionally enriches a `ScanReport` with live VirusTotal API v3 hash-reputation telemetry.
+pub fn enrich_with_virustotal(mut report: ScanReport, api_key: str) needs { http.Client } {
+    if api_key.is_empty() {
+        return
+    }
+    let url = "https://www.virustotal.com/api/v3/files/${report.sha256}"
+    let req_res = try {
+        let r = http.ClientRequest.get(url).with_header("x-apikey", api_key)?
+        http.Client.execute(r)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+            report.virustotal = VirusTotalInfo {
+                checked: true,
+                found: false,
+                malicious: 0,
+                suspicious: 0,
+                harmless: 0,
+                undetected: 0,
+                status_note: "VirusTotal request failed (network or TLS unavailable)",
+            }
+            return
+        },
+    }
+
+    if req_res.status == 404u16 {
+        report.virustotal = VirusTotalInfo {
+            checked: true,
+            found: false,
+            malicious: 0,
+            suspicious: 0,
+            harmless: 0,
+            undetected: 0,
+            status_note: "Hash not found in VirusTotal database (novel or private file)",
+        }
+        return
+    }
+
+    if req_res.status != 200u16 {
+        report.virustotal = VirusTotalInfo {
+            checked: true,
+            found: false,
+            malicious: 0,
+            suspicious: 0,
+            harmless: 0,
+            undetected: 0,
+            status_note: "VirusTotal returned HTTP ${req_res.status}",
+        }
+        return
+    }
+
+    let (mal, susp, harm, undet) = parse_vt_stats(req_res.body.view_of())
+    report.virustotal = VirusTotalInfo {
+        checked: true,
+        found: true,
+        malicious: mal,
+        suspicious: susp,
+        harmless: harm,
+        undetected: undet,
+        status_note: "VirusTotal live: $mal malicious, $susp suspicious, $harm harmless",
+    }
+    if mal > 0 {
+        let added = if mal >= 5 { 80 } else { 45 }
+        report.risk_score = push_finding(
+            mut report.findings,
+            report.risk_score,
+            "CRITICAL",
+            "VIRUSTOTAL_DETECTION",
+            added,
+            "Flagged as malicious by $mal VirusTotal AV engines",
+        )
+        if report.risk_score >= 65 {
+            report.verdict = "DANGEROUS"
+        }
+    }
+}
+
+priv fn parse_vt_stats(body: [u8]) -> (u64, u64, u64, u64) {
+    try {
+        let cur = std.json.Cursor.new(body)
+        let stats = cur.field("data")?.field("attributes")?.field("last_analysis_stats")?
+        let mal = stats.field("malicious")?.as_u64() ?? 0
+        let susp = stats.field("suspicious")?.as_u64() ?? 0
+        let harm = stats.field("harmless")?.as_u64() ?? 0
+        let undet = stats.field("undetected")?.as_u64() ?? 0
+        (mal, susp, harm, undet)
+    } catch {
+        std.json.Bad { .. } => (0, 0, 0, 0),
+    }
+}

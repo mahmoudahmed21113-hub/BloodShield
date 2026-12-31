@@ -1,0 +1,318 @@
+/// BloodShield — Blazing-Fast All-in-One Security Suite written in Blood.
+///
+/// Combines in ONE native binary:
+/// 1. `scan`      — Antivirus & deep file analyzer (magic bytes, PE/ELF, SHA-256, entropy, heuristics, optional VirusTotal)
+/// 2. `speedtest` — Live Internet Speed Test via Cloudflare Speed Test API (download, upload, ping, jitter, ISP)
+/// 3. `index`     — High-speed recursive File Indexer (caches all files + counts PDF/Word/RAR/Archive/Executables)
+/// 4. `search`    — Microsecond search, filter (`--type pdf|word|rar|archive`), and sort by size/name/date
+/// 5. `serve`     — Built-in local Web Control Center (`http://127.0.0.1:8080`) with Drag & Drop scanning
+namespace bloodshield
+
+priv const VERSION: str = "0.1.0"
+priv const DEFAULT_INDEX_FILE: str = "bloodshield-index.json"
+
+priv fn usage_text() -> str {
+    """
+    BloodShield v0.1.0 — Built in Blood (Blazing-Fast Native Systems Language)
+
+    USAGE:
+      bloodshield scan <file> [--vt] [--json]
+          Analyze any downloaded file: true magic-byte type, PE/ELF headers, SHA-256,
+          Shannon entropy, spoofed/double-extension detection & malware heuristics.
+          Pass --vt with VT_API_KEY env var for live VirusTotal v3 lookup.
+
+      bloodshield speedtest [--mb <N>] [--upload-mb <N>] [--json]
+          Run a live Internet Speed Test via Cloudflare's global Speed Test API
+          (Download Mbps, Upload Mbps, Ping, Jitter, ISP & Edge location).
+
+      bloodshield index <dir> [--out <index.json>] [--max <N>] [--json]
+          Recursively index a directory and print speed telemetry + PDF/Word/RAR counts.
+
+      bloodshield search [query] [--index <index.json>] [--dir <dir>]
+                         [--type pdf|word|rar|archive|exe|image|video|code]
+                         [--ext <ext>] [--sort size|size-asc|name|recent] [--limit <N>] [--json]
+          Instantly search your files, find every PDF / Word / RAR, or sort by largest size.
+
+      bloodshield serve [--port <8080>] [--dir <dir-to-preindex>]
+          Start the built-in local Web Dashboard at http://127.0.0.1:<port>
+          with Drag & Drop Antivirus scanning, 1-click Speed Test & File Indexer UI.
+
+      bloodshield --version | help
+    """
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_positional(args: Vec<str>, start: u64) -> Option<str> {
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--mb" || a == "--upload-mb" || a == "--out" || a == "--max" || a == "--index" || a == "--dir" || a == "--type" || a == "--ext" || a == "--sort" || a == "--limit" || a == "--port" {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1
+            continue
+        }
+        return .Some(a)
+    }
+    .None
+}
+
+priv fn render_scan_report_cli(r: ScanReport) -> str {
+    let out = ""
+    out.push("============================================================\n")
+    out.push(" BloodShield Antivirus Report  |  Verdict: ${r.verdict} (${r.risk_score}/100)\n")
+    out.push("============================================================\n")
+    out.push(" File        : ${r.file_name} (${r.size_human})\n")
+    out.push(" Real Type   : ${r.detected_type}\n")
+    out.push(" Extension   : .${r.declared_ext}  (Mismatch: ${r.extension_mismatch}, Double-Ext: ${r.double_extension})\n")
+    out.push(" SHA-256     : ${r.sha256}\n")
+    out.push(" Entropy     : ${r.entropy} / 8.00 bits/byte\n")
+    out.push(" Scan Speed  : ${r.scan_time_us} us (Native Blood)\n")
+    if r.pe_info is .Some(pe) {
+        let secs = std.text.join(pe.section_names, ", ")
+        out.push(" PE Binary   : ${pe.arch} | ${pe.subsystem} | ${pe.sections} sections [$secs]\n")
+    }
+    out.push(" VirusTotal  : ${r.virustotal.status_note}\n")
+    out.push(" Summary     : ${r.summary}\n")
+    if !r.findings.is_empty() {
+        out.push("------------------------------------------------------------\n")
+        out.push(" Findings (${r.findings.len()}):\n")
+        for f in r.findings {
+            out.push("   - [${f.severity}] ${f.rule} (+${f.points} pts): ${f.detail}\n")
+        }
+    }
+    out.push("============================================================\n")
+    out
+}
+
+priv fn render_speedtest_cli(s: SpeedTestResult) -> str {
+    let out = ""
+    out.push("============================================================\n")
+    out.push(" BloodShield Live Speed Test  |  Rating: ${s.rating}\n")
+    out.push("============================================================\n")
+    out.push(" Provider    : ${s.provider}\n")
+    out.push(" ISP / Edge  : ${s.isp} (${s.location}) -> PoP ${s.server_colo}\n")
+    out.push(" Client IP   : ${s.client_ip}\n")
+    out.push("------------------------------------------------------------\n")
+    out.push(" Download    : ${s.download_mbps} Mbps  (${format_bytes(s.downloaded_bytes)})\n")
+    out.push(" Upload      : ${s.upload_mbps} Mbps  (${format_bytes(s.uploaded_bytes)})\n")
+    out.push(" Ping (Min)  : ${s.ping_ms} ms\n")
+    out.push(" Jitter      : ${s.jitter_ms} ms\n")
+    out.push(" Elapsed     : ${s.total_ms} ms\n")
+    if !s.error_msg.is_empty() {
+        out.push(" Warning     : ${s.error_msg}\n")
+    }
+    out.push("============================================================\n")
+    out
+}
+
+priv fn render_index_cli(idx: FileIndex, saved_path: str) -> str {
+    let out = ""
+    out.push("============================================================\n")
+    out.push(" BloodShield File Indexer Complete\n")
+    out.push("============================================================\n")
+    out.push(" Root Dir    : ${idx.root}\n")
+    out.push(" Files Found : ${idx.total_files} files (${idx.total_human}) in ${idx.total_dirs} folders\n")
+    out.push(" Index Time  : ${idx.index_time_ms} ms (Skipped ${idx.skipped_dirs} restricted dirs)\n")
+    out.push(" Breakdown   : PDF=${idx.counts.pdf} | Word=${idx.counts.word} | RAR=${idx.counts.rar} | Archives=${idx.counts.archive} | EXE=${idx.counts.exe} | Code=${idx.counts.code}\n")
+    out.push(" Cache Saved : $saved_path\n")
+    out.push("============================================================\n")
+    out
+}
+
+priv fn render_search_cli(res: SearchResult) -> str {
+    let out = ""
+    out.push("Matched ${res.matched_count} of ${res.total_indexed} indexed files in ${res.query_time_us} us (showing ${res.items.len()}):\n")
+    out.push("------------------------------------------------------------------------\n")
+    for f in res.items {
+        out.push(" [${f.category}] ${f.size_human}  |  ${f.name}\n")
+        out.push("     ${f.path}\n")
+    }
+    out
+}
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client }
+    fails { std.sys.IoError }
+{
+    if args.is_empty() {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+    let cmd = args[0].clone()
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("bloodshield $VERSION (built with Blood 0.0.28)\n")?
+        return 0u8
+    }
+
+    let as_json = has_flag(args, "--json")
+
+    if cmd == "scan" {
+        let .Some(target) = first_positional(args, 1) else {
+            std.sys.Stdio.eprintln("error: missing file path. Usage: bloodshield scan <file> [--vt] [--json]")
+            return 2u8
+        }
+        let report = scan_file_path(target) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: failed to read '$target': $e")
+                return 1u8
+            },
+        }
+        if has_flag(args, "--vt") {
+            let api_key = std.sys.Env.var("VT_API_KEY") ?? ""
+            if api_key.is_empty() {
+                std.sys.Stdio.eprintln("note: --vt passed but VT_API_KEY env var is not set; skipping VirusTotal.")
+            } else {
+                enrich_with_virustotal(mut report, api_key)
+            }
+        }
+        if as_json {
+            let raw = std.json.encode(report)
+            std.sys.Stdio.write_out("$raw\n")?
+        } else {
+            std.sys.Stdio.write_out(render_scan_report_cli(report))?
+        }
+        return if report.verdict == "DANGEROUS" { 3u8 } else { 0u8 }
+    }
+
+    if cmd == "speedtest" {
+        let dl_mb = parse_u64_default(flag_value(args, "--mb") ?? "", 5)
+        let ul_mb = parse_u64_default(flag_value(args, "--upload-mb") ?? "", 2)
+        if !as_json {
+            std.sys.Stdio.write_out("Running live Cloudflare Speed Test (Download ${dl_mb} MB, Upload ${ul_mb} MB)...\n")?
+        }
+        let res = run_speedtest(dl_mb, ul_mb)
+        if as_json {
+            let raw = std.json.encode(res)
+            std.sys.Stdio.write_out("$raw\n")?
+        } else {
+            std.sys.Stdio.write_out(render_speedtest_cli(res))?
+        }
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "index" {
+        let .Some(dir) = first_positional(args, 1) else {
+            std.sys.Stdio.eprintln("error: missing directory. Usage: bloodshield index <dir> [--out index.json]")
+            return 2u8
+        }
+        let out_file = flag_value(args, "--out") ?? DEFAULT_INDEX_FILE
+        let max_files = parse_u64_default(flag_value(args, "--max") ?? "", 250_000)
+        let idx = build_index(dir, max_files)
+        save_index(idx, out_file) catch {
+            e => {
+                std.sys.Stdio.eprintln("warning: could not save index cache '$out_file': $e")
+            },
+        }
+        if as_json {
+            let raw = std.json.encode(idx)
+            std.sys.Stdio.write_out("$raw\n")?
+        } else {
+            std.sys.Stdio.write_out(render_index_cli(idx, out_file))?
+        }
+        return 0u8
+    }
+
+    if cmd == "search" {
+        let idx_file = flag_value(args, "--index") ?? DEFAULT_INDEX_FILE
+        let idx = if flag_value(args, "--dir") is .Some(dir) {
+            build_index(dir, 250_000)
+        } else {
+            load_index(idx_file) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: no index found at '$idx_file'. Run `bloodshield index <dir>` or pass `--dir <dir>`.")
+                    return 2u8
+                },
+            }
+        }
+        let q = SearchQuery {
+            text: first_positional(args, 1) ?? "",
+            category: flag_value(args, "--type") ?? "",
+            ext: flag_value(args, "--ext") ?? "",
+            sort: flag_value(args, "--sort") ?? "size_desc",
+            min_bytes: 0,
+            limit: parse_u64_default(flag_value(args, "--limit") ?? "", 50),
+        }
+        let res = search_index(idx, q)
+        if as_json {
+            let raw = std.json.encode(res)
+            std.sys.Stdio.write_out("$raw\n")?
+        } else {
+            std.sys.Stdio.write_out(render_search_cli(res))?
+        }
+        return 0u8
+    }
+
+    if cmd == "serve" {
+        let port_u64 = parse_u64_default(flag_value(args, "--port") ?? "", 8080)
+        let port: u16 = if port_u64 > 65535 { 8080u16 } else { port_u64.to_u16() }
+        let vt_key = std.sys.Env.var("VT_API_KEY") ?? ""
+        let initial = if flag_value(args, "--dir") is .Some(dir) {
+            std.sys.Stdio.write_out("Pre-indexing '$dir'...\n")?
+            build_index(dir, 150_000)
+        } else {
+            load_index(DEFAULT_INDEX_FILE) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => empty_index(),
+            }
+        }
+        std.sys.Stdio.write_out("BloodShield Control Center running at http://127.0.0.1:$port\n")?
+        std.sys.Stdio.write_out("Press Ctrl+C to stop.\n")?
+        serve_webui(port, move initial, vt_key) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("server io error: could not bind or serve on 127.0.0.1:$port")
+                return 1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("server route configuration error")
+                return 1u8
+            },
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("error: unknown command '$cmd'. Run `bloodshield help` for usage.")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.Client.Host,
+    } {
+        let args = std.os.args()
+        run_cli(args) catch {
+            e => {
+                std.sys.Stdio.eprintln("fatal io error: $e")
+                1u8
+            },
+        }
+    }
+}

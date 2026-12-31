@@ -1,0 +1,651 @@
+/// BloodShield Built-in Local Web Dashboard & REST API (`pkg/http`).
+///
+/// Serves a sleek, zero-CDN, single-binary Control Center on `127.0.0.1:<port>` combining:
+/// - Drag & Drop Antivirus / File Threat Analyzer (`POST /api/scan`, `POST /api/scan-path`)
+/// - Live Cloudflare Speed Test API (`POST /api/speedtest`)
+/// - Instant File Indexer & Search (`POST /api/index`, `GET /api/files`)
+namespace bloodshield
+
+priv const RT_HOME: u32 = 1u32
+priv const RT_HEALTH: u32 = 2u32
+priv const RT_SCAN_UPLOAD: u32 = 3u32
+priv const RT_SCAN_PATH: u32 = 4u32
+priv const RT_SPEEDTEST: u32 = 5u32
+priv const RT_INDEX: u32 = 6u32
+priv const RT_FILES: u32 = 7u32
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HealthResponse {
+    pub app: str,
+    pub version: str,
+    pub language: str,
+    pub indexed_root: str,
+    pub indexed_files: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScanPathRequest {
+    pub path: str,
+    pub virustotal: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct IndexRequest {
+    pub path: str,
+    pub max_files: u64 = 150_000,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct SpeedTestRequest {
+    pub download_mb: u64 = 5,
+    pub upload_mb: u64 = 2,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct IndexSummaryResponse {
+    pub root: str,
+    pub total_files: u64,
+    pub total_dirs: u64,
+    pub skipped_dirs: u64,
+    pub total_bytes: u64,
+    pub total_human: str,
+    pub index_time_ms: u64,
+    pub counts: CategoryCounts,
+}
+
+pub fn empty_index() -> FileIndex {
+    FileIndex {
+        root: "",
+        total_files: 0,
+        total_dirs: 0,
+        skipped_dirs: 0,
+        total_bytes: 0,
+        total_human: "0 B",
+        index_time_ms: 0,
+        counts: CategoryCounts {
+            pdf: 0,
+            word: 0,
+            archive: 0,
+            rar: 0,
+            exe: 0,
+            image: 0,
+            video: 0,
+            audio: 0,
+            code: 0,
+            other: 0,
+        },
+        entries: [],
+    }
+}
+
+priv fn query_param(raw_query: [u8], key: str) -> str {
+    let qs = std.text.from_utf8_slice(raw_query) ?? ""
+    if qs.is_empty() {
+        return ""
+    }
+    let pairs = qs.split("&")
+    for pair in pairs {
+        if (try pair.find("=")) is .Ok(eq) {
+            let k = pair[0..eq].clone()
+            if k == key {
+                let raw_v = pair[eq + 1..pair.len()].clone()
+                let decoded = ""
+                std.enc.push_percent_decode_form_lossy(mut decoded, raw_v)
+                return decoded
+            }
+        }
+    }
+    ""
+}
+
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    if s.is_empty() {
+        return fallback
+    }
+    std.num.parse_u64(s) ?? fallback
+}
+
+pub layer BloodShieldApp(
+    state: std.sync.Shared<std.sync.Mutex<FileIndex>>,
+    vt_api_key: str,
+): http.App needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", RT_HOME)?
+        b.add(http.Method.Get, "/api/health", RT_HEALTH)?
+        b.add(http.Method.Post, "/api/scan", RT_SCAN_UPLOAD)?
+        b.add(http.Method.Post, "/api/scan-path", RT_SCAN_PATH)?
+        b.add(http.Method.Post, "/api/speedtest", RT_SPEEDTEST)?
+        b.add(http.Method.Post, "/api/index", RT_INDEX)?
+        b.add(http.Method.Get, "/api/files", RT_FILES)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == RT_HOME {
+            return http.Response {
+                status: 200u16,
+                content_type: "text/html; charset=utf-8",
+                headers: "",
+                body: http.Body.Text(dashboard_html()),
+            }
+        }
+        if req.route_id == RT_HEALTH {
+            let (root, total): (str, u64) = std.sync.Shared.with_mutex(state) { mut idx =>
+                (idx.root.clone(), idx.total_files)
+            }
+            return http.Response.json(200u16, HealthResponse {
+                app: "BloodShield",
+                version: "0.1.0",
+                language: "Blood 0.0.28 (Native)",
+                indexed_root: root,
+                indexed_files: total,
+            })
+        }
+        if req.route_id == RT_SCAN_UPLOAD {
+            let raw_name = req.header("X-Filename") ?? "uploaded-file.bin"
+            let fname = ""
+            std.enc.push_percent_decode_form_lossy(mut fname, raw_name)
+            let use_vt = (req.header("X-VirusTotal") ?? "") == "1"
+            let report = analyze_bytes(fname, "(uploaded)", req.body_bytes())
+            if use_vt && !vt_api_key.is_empty() {
+                enrich_with_virustotal(mut report, vt_api_key)
+            }
+            return http.Response.json(200u16, report)
+        }
+        if req.route_id == RT_SCAN_PATH {
+            let body_res = try req.json<ScanPathRequest>()
+            let .Ok(payload) = body_res else {
+                return http.Response.error_json(400u16, "bad_request", "Expected JSON: {\"path\": \"...\"}")
+            }
+            let scan_res = try scan_file_path(payload.path)
+            let .Ok(report) = scan_res else {
+                return http.Response.error_json(404u16, "read_failed", "Could not read file at '${payload.path}'")
+            }
+            if payload.virustotal && !vt_api_key.is_empty() {
+                enrich_with_virustotal(mut report, vt_api_key)
+            }
+            return http.Response.json(200u16, report)
+        }
+        if req.route_id == RT_SPEEDTEST {
+            let dl_mb: u64 = 5
+            let ul_mb: u64 = 2
+            if req.body_bytes().len > 0 {
+                if (try req.json<SpeedTestRequest>()) is .Ok(cfg) {
+                    dl_mb = cfg.download_mb
+                    ul_mb = cfg.upload_mb
+                }
+            }
+            let res = run_speedtest(dl_mb, ul_mb)
+            return http.Response.json(200u16, res)
+        }
+        if req.route_id == RT_INDEX {
+            let body_res = try req.json<IndexRequest>()
+            let .Ok(payload) = body_res else {
+                return http.Response.error_json(400u16, "bad_request", "Expected JSON: {\"path\": \"...\"}")
+            }
+            let target = payload.path.trim()
+            if target.is_empty() {
+                return http.Response.error_json(400u16, "empty_path", "Directory path cannot be empty")
+            }
+            let fresh = build_index(target, payload.max_files)
+            let summary = IndexSummaryResponse {
+                root: fresh.root.clone(),
+                total_files: fresh.total_files,
+                total_dirs: fresh.total_dirs,
+                skipped_dirs: fresh.skipped_dirs,
+                total_bytes: fresh.total_bytes,
+                total_human: fresh.total_human.clone(),
+                index_time_ms: fresh.index_time_ms,
+                counts: fresh.counts.clone(),
+            }
+            std.sync.Shared.with_mutex(state) { mut idx =>
+                idx = fresh.clone()
+            }
+            return http.Response.json(200u16, summary)
+        }
+        if req.route_id == RT_FILES {
+            let raw_q = req.query()
+            let q = SearchQuery {
+                text: query_param(raw_q, "q"),
+                category: query_param(raw_q, "category"),
+                ext: query_param(raw_q, "ext"),
+                sort: query_param(raw_q, "sort"),
+                min_bytes: parse_u64_default(query_param(raw_q, "min_bytes"), 0),
+                limit: parse_u64_default(query_param(raw_q, "limit"), 150),
+            }
+            let res = std.sync.Shared.with_mutex(state) { mut idx =>
+                search_index(idx, q)
+            }
+            return http.Response.json(200u16, res)
+        }
+        http.Response.error_json(req.match_status, "not_found", "Route not found")
+    }
+}
+
+/// Starts the BloodShield local Web UI server on `127.0.0.1:port`.
+pub fn serve_webui(port: u16, move initial_index: FileIndex, vt_api_key: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let state = std.sync.Shared.new_mutex<FileIndex>(move initial_index)
+    defer { std.sync.Shared.release_mutex(move state) }
+    let opts = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config {
+            max_body: 33_554_432,
+            idle_ms: 120_000,
+            write_ms: 60_000,
+        },
+        max_conns: 128,
+        tick_ms: .None,
+        drain_ms: 2000,
+    }
+    provide { BloodShieldApp(state, vt_api_key) } {
+        http.serve_with(port, opts, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+    }
+}
+
+priv fn dashboard_html() -> str {
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BloodShield — Native Blood Security, Speed &amp; File Indexer</title>
+<style>
+  :root {
+    --bg: #08080c;
+    --panel: #111118;
+    --panel-2: #171722;
+    --border: #252536;
+    --text: #f3f4f6;
+    --muted: #94a3b8;
+    --crimson: #e11d48;
+    --crimson-glow: rgba(225, 29, 72, 0.25);
+    --green: #10b981;
+    --amber: #f59e0b;
+    --cyan: #06b6d4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: radial-gradient(circle at 20% 0%, rgba(225,29,72,0.12), transparent 40%), var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 24px;
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .logo {
+    width: 44px; height: 44px; border-radius: 12px;
+    background: linear-gradient(135deg, #e11d48, #881337);
+    display: grid; place-items: center; font-weight: 900; font-size: 20px;
+    box-shadow: 0 0 24px var(--crimson-glow);
+  }
+  .brand h1 { font-size: 22px; letter-spacing: -0.02em; }
+  .brand p { font-size: 13px; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(225, 29, 72, 0.14); border: 1px solid rgba(225, 29, 72, 0.4); color: #fda4af;
+    font-family: ui-monospace, 'Cascadia Code', monospace;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--crimson); box-shadow: 0 0 10px var(--crimson); }
+  .tabs { display: flex; gap: 10px; margin-bottom: 22px; flex-wrap: wrap; }
+  .tab {
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    padding: 11px 18px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 14px;
+    transition: all 0.15s ease;
+  }
+  .tab:hover { border-color: #3f3f5c; color: var(--text); }
+  .tab.active {
+    background: linear-gradient(135deg, rgba(225,29,72,0.2), rgba(225,29,72,0.08));
+    border-color: var(--crimson); color: #fff; box-shadow: 0 0 20px var(--crimson-glow);
+  }
+  .section { display: none; }
+  .section.active { display: block; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 22px; margin-bottom: 18px;
+  }
+  .dropzone {
+    border: 2px dashed #3a3a52; border-radius: 14px; padding: 38px 20px; text-align: center;
+    cursor: pointer; transition: all 0.15s ease; background: rgba(255,255,255,0.015);
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--crimson); background: rgba(225,29,72,0.07); }
+  .dropzone h3 { font-size: 17px; margin-bottom: 6px; }
+  .dropzone p { font-size: 13px; color: var(--muted); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input[type="text"], select {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    padding: 10px 14px; border-radius: 10px; font-size: 14px; outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--crimson); }
+  .grow { flex: 1; min-width: 220px; }
+  .btn {
+    background: var(--crimson); color: #fff; border: none; padding: 10px 18px;
+    border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer;
+    transition: transform 0.1s ease, opacity 0.15s;
+  }
+  .btn:hover { opacity: 0.92; }
+  .btn:active { transform: scale(0.98); }
+  .btn.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+  .btn.small { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+  .metric {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  }
+  .metric .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric .val { font-size: 28px; font-weight: 800; margin-top: 6px; font-family: ui-monospace, monospace; }
+  .metric .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .badge {
+    display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    font-family: ui-monospace, monospace;
+  }
+  .badge.CLEAN { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
+  .badge.LOW_RISK { background: rgba(6,182,212,0.16); color: #22d3ee; border: 1px solid rgba(6,182,212,0.4); }
+  .badge.SUSPICIOUS { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+  .badge.DANGEROUS { background: rgba(225,29,72,0.22); color: #fb7185; border: 1px solid rgba(225,29,72,0.55); }
+  .mono { font-family: ui-monospace, 'Cascadia Code', monospace; word-break: break-all; }
+  .finding {
+    border-left: 3px solid var(--crimson); background: var(--panel-2); padding: 10px 14px;
+    border-radius: 0 10px 10px 0; margin-top: 10px;
+  }
+  .finding.MEDIUM { border-left-color: var(--amber); }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
+  .chip {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    padding: 7px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .chip.active { border-color: var(--crimson); color: #fff; background: rgba(225,29,72,0.18); }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .bar { height: 8px; border-radius: 999px; background: #1e1e2e; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; transition: width 0.3s ease; }
+  .muted { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">B</div>
+      <div>
+        <h1>BloodShield</h1>
+        <p>All-in-One Antivirus File Analyzer &middot; Live Speed Test &middot; Instant File Indexer</p>
+      </div>
+    </div>
+    <div class="pill"><span class="dot"></span> POWERED BY BLOOD 0.0.28 (NATIVE)</div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('av', this)">Antivirus &amp; File Analyzer</button>
+    <button class="tab" onclick="switchTab('speed', this)">Internet Speed Test</button>
+    <button class="tab" onclick="switchTab('indexer', this)">File Indexer &amp; Search</button>
+  </div>
+
+  <!-- TAB 1: ANTIVIRUS -->
+  <section id="tab-av" class="section active">
+    <div class="card">
+      <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
+        <h3>Drop any downloaded file here to analyze what it really is</h3>
+        <p>Detects spoofed extensions, PE/ELF binaries, SHA-256 hash, Shannon entropy, macros, PDF scripts &amp; malware heuristics in microseconds</p>
+        <input id="fileInput" type="file" style="display:none" onchange="handleFileSelect(this.files[0])">
+      </div>
+      <div class="row" style="margin-top: 16px;">
+        <input id="scanPathInput" class="grow" type="text" placeholder="Or paste a local file path (e.g. C:\\Users\\...\\Downloads\\setup.exe)">
+        <button class="btn" onclick="scanLocalPath()">Scan Local File</button>
+      </div>
+    </div>
+    <div id="scanResult"></div>
+  </section>
+
+  <!-- TAB 2: SPEED TEST -->
+  <section id="tab-speed" class="section">
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <div>
+          <h3>Live Internet Speed Test (Cloudflare Global API)</h3>
+          <p class="muted">Measures Download Mbps, Upload Mbps, Ping, Jitter, and ISP directly from the native Blood engine.</p>
+        </div>
+        <div class="row">
+          <select id="dlSizeSelect">
+            <option value="2">Quick (2 MB)</option>
+            <option value="5" selected>Standard (5 MB)</option>
+            <option value="10">Deep (10 MB)</option>
+          </select>
+          <button id="speedBtn" class="btn" onclick="runSpeedTest()">Start Speed Test</button>
+        </div>
+      </div>
+    </div>
+    <div id="speedResult"></div>
+  </section>
+
+  <!-- TAB 3: FILE INDEXER -->
+  <section id="tab-indexer" class="section">
+    <div class="card">
+      <div class="row">
+        <input id="indexDirInput" class="grow" type="text" placeholder="Directory to index (e.g. C:\\Users\\YourName\\Downloads or D:\\)">
+        <button id="indexBtn" class="btn" onclick="runIndexer()">Index Directory</button>
+      </div>
+      <div id="indexStats" class="muted" style="margin-top: 10px;">Enter a folder path and click Index Directory to scan all PDF, Word, RAR/ZIP, and large files.</div>
+      <div class="chips" id="catChips">
+        <button class="chip active" onclick="setCat('', this)">All Files</button>
+        <button class="chip" onclick="setCat('pdf', this)">PDFs</button>
+        <button class="chip" onclick="setCat('word', this)">Word (.doc/.docx)</button>
+        <button class="chip" onclick="setCat('rar', this)">RAR Only</button>
+        <button class="chip" onclick="setCat('archive', this)">All Archives (.rar/.zip/.7z)</button>
+        <button class="chip" onclick="setCat('exe', this)">Executables</button>
+        <button class="chip" onclick="setCat('code', this)">Code</button>
+      </div>
+      <div class="row">
+        <input id="searchQuery" class="grow" type="text" placeholder="Instant search by file name or path..." oninput="queryFiles()">
+        <select id="sortSelect" onchange="queryFiles()">
+          <option value="size_desc" selected>Sort: Largest First</option>
+          <option value="size_asc">Sort: Smallest First</option>
+          <option value="name">Sort: Name (A-Z)</option>
+          <option value="recent">Sort: Most Recent</option>
+        </select>
+      </div>
+    </div>
+    <div class="card" id="filesTableWrap">
+      <div class="muted">No files indexed yet.</div>
+    </div>
+  </section>
+</div>
+
+<script>
+var currentCategory = "";
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.section').forEach(function(s) { s.classList.remove('active'); });
+  document.querySelectorAll('.tab').forEach(function(b) { b.classList.remove('active'); });
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+}
+
+var dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', function(e) { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', function() { dz.classList.remove('drag'); });
+dz.addEventListener('drop', function(e) {
+  e.preventDefault(); dz.classList.remove('drag');
+  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) handleFileSelect(e.dataTransfer.files[0]);
+});
+
+function esc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function handleFileSelect(file) {
+  if (!file) return;
+  document.getElementById('scanResult').innerHTML = '<div class="card">Analyzing <b>' + esc(file.name) + '</b> in Blood...</div>';
+  var buf = await file.arrayBuffer();
+  var res = await fetch('/api/scan', {
+    method: 'POST',
+    headers: { 'X-Filename': encodeURIComponent(file.name) },
+    body: buf
+  });
+  var data = await res.json();
+  renderScanReport(data);
+}
+
+async function scanLocalPath(overridePath) {
+  var p = overridePath || document.getElementById('scanPathInput').value.trim();
+  if (!p) return;
+  document.getElementById('scanPathInput').value = p;
+  document.getElementById('scanResult').innerHTML = '<div class="card">Scanning local file <b>' + esc(p) + '</b>...</div>';
+  var res = await fetch('/api/scan-path', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: p, virustotal: false })
+  });
+  var data = await res.json();
+  if (!res.ok) {
+    document.getElementById('scanResult').innerHTML = '<div class="card" style="border-color:#e11d48">Error: ' + esc(data.message || 'Scan failed') + '</div>';
+    return;
+  }
+  renderScanReport(data);
+}
+
+function renderScanReport(r) {
+  var barColor = r.risk_score >= 65 ? '#e11d48' : (r.risk_score >= 35 ? '#f59e0b' : '#10b981');
+  var findingsHtml = '';
+  if (r.findings && r.findings.length > 0) {
+    findingsHtml = '<h4 style="margin-top:16px">Threat Findings (' + r.findings.length + ')</h4>';
+    r.findings.forEach(function(f) {
+      findingsHtml += '<div class="finding ' + esc(f.severity) + '"><b>[' + esc(f.severity) + '] ' + esc(f.rule) + ' (+' + f.points + ' pts)</b><div class="muted">' + esc(f.detail) + '</div></div>';
+    });
+  } else {
+    findingsHtml = '<div class="finding" style="border-left-color:#10b981;margin-top:14px"><b>No static threat indicators detected.</b><div class="muted">Magic bytes, structure, entropy, and heuristic checks passed cleanly.</div></div>';
+  }
+  var peHtml = '';
+  if (r.pe_info) {
+    peHtml = '<div class="metric" style="margin-top:14px"><div class="label">PE Executable Header</div><div style="margin-top:6px"><b>Arch:</b> ' + esc(r.pe_info.arch) + ' &middot; <b>Subsystem:</b> ' + esc(r.pe_info.subsystem) + ' &middot; <b>Sections (' + r.pe_info.sections + '):</b> <span class="mono">' + esc((r.pe_info.section_names || []).join(', ')) + '</span></div></div>';
+  }
+  document.getElementById('scanResult').innerHTML =
+    '<div class="card">' +
+      '<div class="row" style="justify-content:space-between;margin-bottom:14px">' +
+        '<div><h2>' + esc(r.file_name) + '</h2><p class="muted">' + esc(r.summary) + '</p></div>' +
+        '<span class="badge ' + esc(r.verdict) + '">' + esc(r.verdict) + ' &middot; ' + r.risk_score + '/100</span>' +
+      '</div>' +
+      '<div class="bar"><div style="width:' + r.risk_score + '%;background:' + barColor + '"></div></div>' +
+      '<div class="grid-4" style="margin-top:16px">' +
+        '<div class="metric"><div class="label">Real File Type</div><div class="val" style="font-size:15px">' + esc(r.detected_type) + '</div><div class="sub">Declared: .' + esc(r.declared_ext || 'none') + (r.extension_mismatch ? ' (SPOOFED!)' : '') + '</div></div>' +
+        '<div class="metric"><div class="label">File Size</div><div class="val" style="font-size:20px">' + esc(r.size_human) + '</div><div class="sub">' + r.size_bytes + ' bytes</div></div>' +
+        '<div class="metric"><div class="label">Shannon Entropy</div><div class="val" style="font-size:20px">' + esc(r.entropy) + ' / 8.00</div><div class="sub">' + (r.entropy_x100 >= 720 ? 'High (packed/encrypted)' : 'Normal distribution') + '</div></div>' +
+        '<div class="metric"><div class="label">Blood Scan Time</div><div class="val" style="font-size:20px;color:#34d399">' + r.scan_time_us + ' &micro;s</div><div class="sub">Native Blood engine</div></div>' +
+      '</div>' +
+      '<div class="metric" style="margin-top:14px"><div class="label">SHA-256 Digest</div><div class="mono" style="margin-top:6px;font-size:13px">' + esc(r.sha256) + '</div><div class="sub">' + esc(r.virustotal ? r.virustotal.status_note : '') + '</div></div>' +
+      peHtml + findingsHtml +
+    '</div>';
+}
+
+async function runSpeedTest() {
+  var btn = document.getElementById('speedBtn');
+  var mb = parseInt(document.getElementById('dlSizeSelect').value, 10) || 5;
+  btn.disabled = true; btn.textContent = 'Testing...';
+  document.getElementById('speedResult').innerHTML = '<div class="card">Running live Cloudflare Speed Test (Ping, Download ' + mb + ' MB, Upload 2 MB)...</div>';
+  try {
+    var res = await fetch('/api/speedtest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ download_mb: mb, upload_mb: 2 })
+    });
+    var d = await res.json();
+    document.getElementById('speedResult').innerHTML =
+      '<div class="card">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:16px">' +
+          '<div><h3>' + esc(d.isp) + ' (' + esc(d.location) + ')</h3><p class="muted">IP: ' + esc(d.client_ip) + ' &middot; Cloudflare PoP: ' + esc(d.server_colo) + ' &middot; Completed in ' + d.total_ms + ' ms</p></div>' +
+          '<span class="badge CLEAN">' + esc(d.rating) + '</span>' +
+        '</div>' +
+        '<div class="grid-4">' +
+          '<div class="metric"><div class="label">Download</div><div class="val" style="color:#34d399">' + esc(d.download_mbps) + '</div><div class="sub">Mbps</div></div>' +
+          '<div class="metric"><div class="label">Upload</div><div class="val" style="color:#22d3ee">' + esc(d.upload_mbps) + '</div><div class="sub">Mbps</div></div>' +
+          '<div class="metric"><div class="label">Ping (Min)</div><div class="val" style="color:#fbbf24">' + esc(d.ping_ms) + '</div><div class="sub">ms</div></div>' +
+          '<div class="metric"><div class="label">Jitter</div><div class="val">' + esc(d.jitter_ms) + '</div><div class="sub">ms</div></div>' +
+        '</div>' +
+        (d.error_msg ? '<div class="finding" style="margin-top:12px">' + esc(d.error_msg) + '</div>' : '') +
+      '</div>';
+  } finally {
+    btn.disabled = false; btn.textContent = 'Start Speed Test';
+  }
+}
+
+async function runIndexer() {
+  var dir = document.getElementById('indexDirInput').value.trim();
+  if (!dir) return;
+  var btn = document.getElementById('indexBtn');
+  btn.disabled = true; btn.textContent = 'Indexing...';
+  try {
+    var res = await fetch('/api/index', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: dir, max_files: 150000 })
+    });
+    var s = await res.json();
+    if (!res.ok) {
+      document.getElementById('indexStats').textContent = 'Error: ' + (s.message || 'Index failed');
+      return;
+    }
+    document.getElementById('indexStats').innerHTML =
+      'Indexed <b>' + s.total_files + '</b> files (' + esc(s.total_human) + ') across ' + s.total_dirs + ' folders in <b style="color:#34d399">' + s.index_time_ms + ' ms</b> &middot; PDFs: <b>' + s.counts.pdf + '</b> &middot; Word: <b>' + s.counts.word + '</b> &middot; RAR: <b>' + s.counts.rar + '</b> &middot; Archives: <b>' + s.counts.archive + '</b>';
+    queryFiles();
+  } finally {
+    btn.disabled = false; btn.textContent = 'Index Directory';
+  }
+}
+
+function setCat(cat, el) {
+  currentCategory = cat;
+  document.querySelectorAll('#catChips .chip').forEach(function(c) { c.classList.remove('active'); });
+  el.classList.add('active');
+  queryFiles();
+}
+
+async function queryFiles() {
+  var q = encodeURIComponent(document.getElementById('searchQuery').value.trim());
+  var sort = encodeURIComponent(document.getElementById('sortSelect').value);
+  var cat = encodeURIComponent(currentCategory);
+  var res = await fetch('/api/files?q=' + q + '&category=' + cat + '&sort=' + sort + '&limit=150');
+  var d = await res.json();
+  if (!d.items || d.items.length === 0) {
+    document.getElementById('filesTableWrap').innerHTML = '<div class="muted">0 matching files (Total indexed: ' + d.total_indexed + ', queried in ' + d.query_time_us + ' &micro;s).</div>';
+    return;
+  }
+  var rows = '';
+  d.items.forEach(function(f) {
+    rows += '<tr>' +
+      '<td><b>' + esc(f.name) + '</b><div class="muted mono" style="font-size:11px">' + esc(f.path) + '</div></td>' +
+      '<td><span class="badge LOW_RISK">' + esc(f.category.toUpperCase()) + '</span></td>' +
+      '<td class="mono">' + esc(f.size_human) + '</td>' +
+      '<td><button class="btn secondary small" data-path="' + esc(f.path) + '" onclick="scanFromIndex(this.getAttribute(\'data-path\'))">Scan</button></td>' +
+    '</tr>';
+  });
+  document.getElementById('filesTableWrap').innerHTML =
+    '<div class="muted" style="margin-bottom:8px">Showing ' + d.items.length + ' of ' + d.matched_count + ' matches (queried ' + d.total_indexed + ' files in <b style="color:#34d399">' + d.query_time_us + ' &micro;s</b>)</div>' +
+    '<table><thead><tr><th>File</th><th>Category</th><th>Size</th><th>Action</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+function scanFromIndex(path) {
+  var avTab = document.querySelectorAll('.tab')[0];
+  switchTab('av', avTab);
+  scanLocalPath(path);
+}
+
+fetch('/api/health').then(function(r) { return r.json(); }).then(function(h) {
+  if (h.indexed_root) {
+    document.getElementById('indexDirInput').value = h.indexed_root;
+    queryFiles();
+  }
+});
+</script>
+</body>
+</html>
+"""
+}

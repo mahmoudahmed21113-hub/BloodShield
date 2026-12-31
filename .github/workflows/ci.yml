@@ -1,0 +1,70 @@
+name: BloodShield CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: bloodshield
+          - os: macos-15
+            bin: bloodshield
+          - os: windows-latest
+            bin: bloodshield.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          eol: lf
+
+      - name: Install Blood (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.ps1" -OutFile install.ps1 -UseBasicParsing
+          pwsh -File install.ps1 -Version 0.0.28
+          echo "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Check & Lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Run full native test suite
+        run: blood test
+
+      - name: Build native release binary
+        run: blood build bloodshield.main -o ${{ matrix.bin }}
+
+      - name: Smoke test binary
+        shell: bash
+        run: ./${{ matrix.bin }} --version
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodshield-${{ matrix.os }}
+          path: ${{ matrix.bin }}

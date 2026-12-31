@@ -1,0 +1,298 @@
+/// BloodShield Ultra-Fast File Indexer & Search Engine.
+///
+/// Recursively scans directories at native speed, classifies every file
+/// (`pdf`, `word`, `archive`, `exe`, `image`, `video`, `audio`, `code`, `other`),
+/// persists a JSON cache, and supports instant substring search, extension/category
+/// filtering (all PDFs, all Word docs, all RAR/ZIP archives), and sorting by size/name/date.
+namespace bloodshield
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FileEntry {
+    pub name: str,
+    pub path: str,
+    pub ext: str,
+    pub category: str,
+    pub size_bytes: u64,
+    pub size_human: str,
+    pub modified_ns: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CategoryCounts {
+    pub pdf: u64,
+    pub word: u64,
+    pub archive: u64,
+    pub rar: u64,
+    pub exe: u64,
+    pub image: u64,
+    pub video: u64,
+    pub audio: u64,
+    pub code: u64,
+    pub other: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FileIndex {
+    pub root: str,
+    pub total_files: u64,
+    pub total_dirs: u64,
+    pub skipped_dirs: u64,
+    pub total_bytes: u64,
+    pub total_human: str,
+    pub index_time_ms: u64,
+    pub counts: CategoryCounts,
+    pub entries: Vec<FileEntry>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SearchQuery {
+    pub text: str = "",
+    pub category: str = "",
+    pub ext: str = "",
+    pub sort: str = "size_desc",
+    pub min_bytes: u64 = 0,
+    pub limit: u64 = 100,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SearchResult {
+    pub total_indexed: u64,
+    pub matched_count: u64,
+    pub query_time_us: u64,
+    pub counts: CategoryCounts,
+    pub items: Vec<FileEntry>,
+}
+
+pub fn classify_extension(ext: str) -> str {
+    match ext {
+        "pdf" => "pdf",
+        "doc" | "docx" | "rtf" | "odt" | "docm" | "dotx" => "word",
+        "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" | "iso" => "archive",
+        "exe" | "dll" | "msi" | "bat" | "cmd" | "ps1" | "vbs" | "scr" | "jar" | "apk" | "com" => "exe",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff" => "image",
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" => "video",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => "audio",
+        "blood" | "rs" | "cs" | "c" | "cpp" | "h" | "hpp" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "md" | "sql" | "xml" => "code",
+        _ => "other",
+    }
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "$$RECYCLE.BIN" || name == "System Volume Information" || name == ".vs" || name == "WinSxS"
+}
+
+/// Recursively indexes `root` using an iterative workstack (zero recursion overflow risk).
+pub fn build_index(root: str, max_files: u64 = 250_000) -> FileIndex needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let entries: Vec<FileEntry> = []
+    let stack: Vec<str> = [root.clone()]
+    let total_dirs: u64 = 0
+    let skipped_dirs: u64 = 0
+    let total_bytes: u64 = 0
+
+    let c_pdf: u64 = 0
+    let c_word: u64 = 0
+    let c_archive: u64 = 0
+    let c_rar: u64 = 0
+    let c_exe: u64 = 0
+    let c_image: u64 = 0
+    let c_video: u64 = 0
+    let c_audio: u64 = 0
+    let c_code: u64 = 0
+    let c_other: u64 = 0
+
+    while !stack.is_empty() && entries.len() < max_files {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        total_dirs += 1
+        let listing = try std.sys.Fs.list(dir)
+        let .Ok(items) = listing else {
+            skipped_dirs += 1
+            continue
+        }
+        for item in items {
+            let child_path = std.path.join(dir, item.name)
+            match item.kind {
+                .Dir => {
+                    if !should_skip_dir(item.name) {
+                        stack.push(move child_path)
+                    }
+                },
+                .File => {
+                    if entries.len() >= max_files {
+                        break
+                    }
+                    let st_res = try std.sys.Fs.lstat(child_path)
+                    let (fsize, mtime): (u64, i64) = match st_res {
+                        .Ok(st) => (st.len, st.modified.ns),
+                        .Err(_) => (0u64, 0i64),
+                    }
+                    let ext = extension_of(item.name)
+                    let cat = classify_extension(ext)
+                    total_bytes += fsize
+                    if ext == "rar" {
+                        c_rar += 1
+                    }
+                    match cat {
+                        "pdf" => { c_pdf += 1 },
+                        "word" => { c_word += 1 },
+                        "archive" => { c_archive += 1 },
+                        "exe" => { c_exe += 1 },
+                        "image" => { c_image += 1 },
+                        "video" => { c_video += 1 },
+                        "audio" => { c_audio += 1 },
+                        "code" => { c_code += 1 },
+                        _ => { c_other += 1 },
+                    }
+                    entries.push(FileEntry {
+                        name: item.name.clone(),
+                        path: move child_path,
+                        ext,
+                        category: cat,
+                        size_bytes: fsize,
+                        size_human: format_bytes(fsize),
+                        modified_ns: mtime,
+                    })
+                },
+                .Symlink | .Other => {},
+            }
+        }
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    FileIndex {
+        root: root.clone(),
+        total_files: entries.len(),
+        total_dirs,
+        skipped_dirs,
+        total_bytes,
+        total_human: format_bytes(total_bytes),
+        index_time_ms: elapsed_ms,
+        counts: CategoryCounts {
+            pdf: c_pdf,
+            word: c_word,
+            archive: c_archive,
+            rar: c_rar,
+            exe: c_exe,
+            image: c_image,
+            video: c_video,
+            audio: c_audio,
+            code: c_code,
+            other: c_other,
+        },
+        entries,
+    }
+}
+
+pub fn save_index(index: FileIndex, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(index)
+    std.sys.write_text(path, encoded)?
+}
+
+pub fn load_index(path: str) -> FileIndex needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text(path)?
+    std.json.decode<FileIndex>(raw)?
+}
+
+/// Searches, filters, and sorts an indexed collection of files in microseconds.
+pub fn search_index(index: FileIndex, q: SearchQuery) -> SearchResult needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let q_text = std.text.ascii_lower_str(q.text.trim())
+    let q_cat = std.text.ascii_lower_str(q.category.trim())
+    let q_ext = std.text.ascii_lower_str(q.ext.trim())
+    if q_ext.starts_with(".") {
+        q_ext = q_ext[1..q_ext.len()].clone()
+    }
+
+    let matched: Vec<FileEntry> = []
+    for entry in index.entries {
+        if entry.size_bytes < q.min_bytes {
+            continue
+        }
+        if !q_cat.is_empty() && q_cat != "all" {
+            if q_cat == "rar" {
+                if entry.ext != "rar" {
+                    continue
+                }
+            } else if entry.category != q_cat {
+                continue
+            }
+        }
+        if !q_ext.is_empty() && entry.ext != q_ext {
+            continue
+        }
+        if !q_text.is_empty() {
+            let low_name = std.text.ascii_lower_str(entry.name)
+            let low_path = std.text.ascii_lower_str(entry.path)
+            if !low_name.contains(q_text) && !low_path.contains(q_text) {
+                continue
+            }
+        }
+        matched.push(entry.clone())
+    }
+
+    let total_matched = matched.len()
+    let sort_mode = std.text.ascii_lower_str(q.sort.trim())
+    if sort_mode == "size_asc" || sort_mode == "size-asc" {
+        matched.sort_by { a, b => compare_u64(a.size_bytes, b.size_bytes) }
+    } else if sort_mode == "name" || sort_mode == "name_asc" {
+        matched.sort_by { a, b => compare_str_ci(a.name, b.name) }
+    } else if sort_mode == "recent" || sort_mode == "date" {
+        matched.sort_by { a, b => compare_i64_desc(a.modified_ns, b.modified_ns) }
+    } else {
+        // Default: largest files first
+        matched.sort_by { a, b => compare_u64(b.size_bytes, a.size_bytes) }
+    }
+
+    let lim = if q.limit == 0 { 100 } else { q.limit }
+    let out: Vec<FileEntry> = if matched.len() > lim {
+        matched.slice(0, lim)
+    } else {
+        move matched
+    }
+
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    SearchResult {
+        total_indexed: index.total_files,
+        matched_count: total_matched,
+        query_time_us: elapsed_us,
+        counts: index.counts.clone(),
+        items: move out,
+    }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_str_ci(a: str, b: str) -> Ordering {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    let min_len = std.num.min(la.len(), lb.len())
+    for i in 0..min_len {
+        let ba = la.byte(i)
+        let bb = lb.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    compare_u64(la.len(), lb.len())
+}
