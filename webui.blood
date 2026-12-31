@@ -134,7 +134,7 @@ pub layer BloodShieldApp(
             }
             return http.Response.json(200u16, HealthResponse {
                 app: "BloodShield",
-                version: "0.1.0",
+                version: "0.1.1",
                 language: "Blood 0.0.28 (Native)",
                 indexed_root: root,
                 indexed_files: total,
@@ -624,7 +624,7 @@ async function queryFiles() {
       '<td><b>' + esc(f.name) + '</b><div class="muted mono" style="font-size:11px">' + esc(f.path) + '</div></td>' +
       '<td><span class="badge LOW_RISK">' + esc(f.category.toUpperCase()) + '</span></td>' +
       '<td class="mono">' + esc(f.size_human) + '</td>' +
-      '<td><button class="btn secondary small" data-path="' + esc(f.path) + '" onclick="scanFromIndex(this.getAttribute(\'data-path\'))">Scan</button></td>' +
+      '<td><button class="btn secondary small" data-path="' + esc(f.path) + '" onclick="scanFromIndex(this.dataset.path)">Scan</button></td>' +
     '</tr>';
   });
   document.getElementById('filesTableWrap').innerHTML =

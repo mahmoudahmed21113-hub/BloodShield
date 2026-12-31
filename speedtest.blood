@@ -90,10 +90,19 @@ pub fn run_speedtest(download_mb: u64 = 5, upload_mb: u64 = 2, base_url: str = "
     let dl_bytes_req = dl_mb * 1_000_000
     let ul_bytes_req = ul_mb * 1_000_000
 
-    // 1. Fetch network metadata (/meta)
-    let (client_ip, isp, location, server_colo) = match (try http.Client.get("$base_url/meta")) {
-        .Ok(resp) if resp.status == 200u16 => parse_meta_json(resp.body.view_of()),
-        _ => ("Unknown", "Unknown ISP", "Global", "Cloudflare Edge"),
+    // 1. Fetch network metadata (/meta — Cloudflare requires Referer header)
+    let meta_res = try {
+        let req = http.ClientRequest.get("$base_url/meta")
+            .with_header("Referer", "https://speed.cloudflare.com/")?
+            .with_header("Accept", "application/json")?
+        http.Client.execute(req)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientResponse { status: 0u16 },
+    }
+    let (client_ip, isp, location, server_colo) = if meta_res.status == 200u16 {
+        parse_meta_json(meta_res.body.view_of())
+    } else {
+        ("Unknown", "Unknown ISP", "Global", "Cloudflare Edge")
     }
 
     // 2. Measure latency (4 lightweight pings) & jitter

@@ -8,12 +8,12 @@
 /// 5. `serve`     — Built-in local Web Control Center (`http://127.0.0.1:8080`) with Drag & Drop scanning
 namespace bloodshield
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.1.1"
 priv const DEFAULT_INDEX_FILE: str = "bloodshield-index.json"
 
 priv fn usage_text() -> str {
     """
-    BloodShield v0.1.0 — Built in Blood (Blazing-Fast Native Systems Language)
+    BloodShield v0.1.1 — Built in Blood (Blazing-Fast Native Systems Language)
 
     USAGE:
       bloodshield scan <file> [--vt] [--json]

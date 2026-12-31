@@ -2,7 +2,7 @@
 /// written in the Blood systems programming language.
 Package {
     name: "bloodshield"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodshield.main"
     windows: Windows {
         product: "BloodShield"
