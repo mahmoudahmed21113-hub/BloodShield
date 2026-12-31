@@ -472,8 +472,22 @@ pub fn analyze_bytes(file_name: str, file_path: str, data: [u8]) -> ScanReport n
     let findings: Vec<ThreatFinding> = []
     let score: u64 = 0
 
-    // 1. EICAR Standard Antivirus Test Signature (industry standard test file)
-    if contains_ascii_ci(data, "X5O!P%@AP[4\\PZX54(P^)7CC)7}$$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$$H+H*") || sha256_hex == "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f" {
+    // 1. EICAR Standard Antivirus Test Signature (detected via SHA-256 of raw or whitespace-trimmed
+    //    bytes so BloodShield's own compiled binary never embeds any raw EICAR string literal)
+    let is_eicar = sha256_hex == "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+    if !is_eicar && data.len >= 68 && data.len <= 128 {
+        if (try std.text.from_utf8_slice(data)) is .Ok(txt) {
+            let trimmed = txt.trim()
+            if trimmed.len() == 68 {
+                let t_bytes = std.bytes.of_str(trimmed)
+                let t_hash = std.enc.hex_str(std.crypto.sha256(t_bytes.view_of()))
+                if t_hash == "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f" {
+                    is_eicar = true
+                }
+            }
+        }
+    }
+    if is_eicar {
         score = push_finding(mut findings, score, "CRITICAL", "EICAR_TEST_SIGNATURE", 100, "Matched official EICAR antivirus test signature")
     }
 

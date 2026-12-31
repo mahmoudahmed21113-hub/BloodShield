@@ -55,25 +55,31 @@ pub fn rate_speed(download_x100: u64) -> str {
     }
 }
 
-priv fn parse_meta_json(body: [u8]) -> (str, str, str, str) {
+priv fn json_field_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
     try {
-        let cur = std.json.Cursor.new(body)
-        let ip = cur.field("clientIp")?.as_str() ?? "Unknown"
-        let isp = cur.field("asOrganization")?.as_str() ?? "Unknown ISP"
-        let city = cur.field("city")?.as_str() ?? ""
-        let country = cur.field("country")?.as_str() ?? ""
-        let colo = cur.field("colo")?.as_str() ?? "Edge"
-        let loc = if !city.is_empty() && !country.is_empty() {
-            "$city, $country"
-        } else if !country.is_empty() {
-            country
-        } else {
-            "Global"
-        }
-        (ip, isp, loc, colo)
+        cur.field(key)?.as_str()?
     } catch {
-        std.json.Bad { .. } => ("Unknown", "Unknown ISP", "Global", "Edge"),
+        std.json.Bad { .. } => fallback.clone(),
     }
+}
+
+priv fn parse_meta_json(body: [u8]) -> (str, str, str, str) {
+    let cur = std.json.Cursor.new(body)
+    let ip = json_field_or(cur, "clientIp", "Unknown")
+    let isp = json_field_or(cur, "asOrganization", "Unknown ISP")
+    let city = json_field_or(cur, "city", "Unknown")
+    let country = json_field_or(cur, "country", "Global")
+    let colo_iata = try {
+        cur.field("colo")?.field("iata")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => json_field_or(cur, "colo", "Edge"),
+    }
+    let loc = if city != "Unknown" && country != "Global" {
+        "$city, $country"
+    } else {
+        country
+    }
+    (ip, isp, loc, colo_iata)
 }
 
 /// Runs a complete live internet speed test against `base_url` (defaults to `https://speed.cloudflare.com`).

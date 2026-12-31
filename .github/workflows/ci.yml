@@ -1,11 +1,15 @@
-name: BloodShield CI
+name: BloodShield CI & Release
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-and-test:
@@ -15,19 +19,17 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: bloodshield
+            bin: bloodshield-linux-x86_64
           - os: macos-15
-            bin: bloodshield
+            bin: bloodshield-macos-arm64
           - os: windows-latest
-            bin: bloodshield.exe
+            bin: bloodshield-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          eol: lf
 
       - name: Install Blood (Linux / macOS)
         if: runner.os != 'Windows'
@@ -66,5 +68,45 @@ jobs:
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bloodshield-${{ matrix.os }}
+          name: ${{ matrix.bin }}
           path: ${{ matrix.bin }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all native binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "BloodShield ${GITHUB_REF_NAME} — Native Zero-GC Release (Built in Blood)" \
+            --notes "## BloodShield ${GITHUB_REF_NAME}
+
+          Blazing-fast, zero-GC, single-binary **Antivirus File Analyzer**, **Live Cloudflare Speed Test**, and **Instant File Indexer** — built 100% in the **Blood** systems programming language (\`v0.0.28\`).
+
+          ### Highlights
+          - **Antivirus & Deep File Analyzer (\`scan\`):** Magic-byte detection (30+ formats), spoofed/double-extension traps, PE64 header & packer inspection, SHA-256, Shannon entropy, malware heuristics, and optional VirusTotal v3 lookup.
+          - **Live Speed Test (\`speedtest\`):** Real Download/Upload Mbps, Ping, Jitter, ISP & Cloudflare PoP over audited AWS-LC TLS 1.3.
+          - **Ultra-Fast File Indexer (\`index\` / \`search\`):** Microsecond search, 1-click PDF / Word / RAR / Archive filters, and instant sorting by file size.
+          - **Built-in Web Dashboard (\`serve\`):** Single-binary local Control Center at \`http://127.0.0.1:8080\` with Drag & Drop file scanning.
+
+          ### Downloads
+          - **Windows (x86-64):** \`bloodshield-windows-x86_64.exe\`
+          - **Linux (x86-64):** \`bloodshield-linux-x86_64\`
+          - **macOS (Apple Silicon arm64):** \`bloodshield-macos-arm64\`
+          - **Checksums:** \`SHA256SUMS.txt\`"

@@ -228,7 +228,7 @@ test "speedtest engine parses cloudflare meta and computes mbps" {
     assert rate_speed(25_000) == "ULTRA FAST"
     assert rate_speed(8_000) == "FAST"
 
-    let meta_json = std.bytes.of_str("{\"clientIp\":\"197.55.10.2\",\"asOrganization\":\"Telecom Egypt\",\"city\":\"Mansoura\",\"country\":\"EG\",\"colo\":\"CAI\"}")
+    let meta_json = std.bytes.of_str("{\"clientIp\":\"197.55.10.2\",\"asOrganization\":\"Telecom Egypt\",\"city\":\"Mansoura\",\"country\":\"EG\",\"colo\":{\"iata\":\"CAI\",\"city\":\"Cairo\"}}")
     let dl_payload = Vec.filled<u8>(1_000_000, 0x61u8)
     let stub = http.ClientStubConfig {
         routes: [
